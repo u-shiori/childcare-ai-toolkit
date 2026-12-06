@@ -8,6 +8,18 @@ from pathlib import Path
 
 from . import capture_writer, classify, discord_client, state
 
+# classify.write_entries が書き込むディレクトリ + capture/の生ログ + state.json のみを
+# コミット対象として許可する。これ以外のパスが変更されていたら、バグまたは想定外の
+# 書き込みとみなしてコミットを中止する(プロンプトインジェクション対策の第二防衛線)。
+ALLOWED_PATH_PREFIXES = (
+    "capture/",
+    "journal/",
+    "knowledge/",
+    "ideas/business/",
+    "private/",
+    "_meta/state.json",
+)
+
 
 def run(kb_root: Path) -> None:
     bot_token = _require_env("DISCORD_BOT_TOKEN")
@@ -23,7 +35,9 @@ def run(kb_root: Path) -> None:
     capture_writer.append_capture(kb_root, messages)
 
     classification_input = capture_writer.build_classification_input(messages)
-    summary = classify.run_classification(kb_root, classification_input)
+    entries = classify.run_classification(classification_input)
+    day = messages[-1].created_at[:10] or "unknown-date"
+    summary = classify.write_entries(kb_root, entries, day)
 
     state.save_last_message_id(kb_root, messages[-1].message_id)
 
@@ -35,17 +49,29 @@ def run(kb_root: Path) -> None:
 
 
 def _git_commit_and_push(kb_root: Path, message_count: int) -> None:
-    def git(*args: str) -> None:
-        subprocess.run(["git", *args], cwd=kb_root, check=True)
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=kb_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
 
-    git("add", "-A")
-    status = subprocess.run(
-        ["git", "status", "--porcelain"], cwd=kb_root, capture_output=True, text=True, check=True
-    )
-    if not status.stdout.strip():
+    status = git("status", "--porcelain")
+    changed_paths = [line[3:].strip() for line in status.stdout.splitlines() if line.strip()]
+    if not changed_paths:
         print("[main] nothing to commit (classification produced no file changes)")
         return
 
+    unexpected = [p for p in changed_paths if not p.startswith(ALLOWED_PATH_PREFIXES)]
+    if unexpected:
+        raise RuntimeError(
+            "Refusing to commit: unexpected paths changed "
+            f"(possible bug or unsafe content): {unexpected}"
+        )
+
+    git("add", *changed_paths)
     git("commit", "-m", f"capture: {message_count}件のDiscordメッセージを処理")
     git("push")
 
